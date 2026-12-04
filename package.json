@@ -24,9 +24,11 @@
       "main.js",
       "preload.js",
       "index.html",
-      "tray.png"
+      "tray.png",
+      "build/icon.ico"
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         "portable"
       ],

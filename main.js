@@ -49,6 +49,7 @@ function createWindow() {
   win = new BrowserWindow({
     width: 760, height: 260, ...(ok ? bb : {}), minWidth: 360, minHeight: 140,
     transparent: true, frame: false, hasShadow: false, alwaysOnTop: true,
+    ...(process.platform === 'win32' ? { icon: path.join(__dirname, 'build', 'icon.ico') } : {}),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true },
   });
   win.setAlwaysOnTop(true, 'screen-saver');
@@ -531,12 +532,39 @@ async function ensureOllama() {
     if (!bin) throw new Error('В архиве Ollama не найден ' + OLLAMA_EXE);
     if (process.platform !== 'win32') fs.chmodSync(bin, 0o755);
   }
-  send('progress', { text: 'Запускаю Ollama…', pct: null });
-  ollamaProc = spawn(bin, ['serve'], { env: { ...process.env, OLLAMA_HOST: '127.0.0.1:11434', OLLAMA_KEEP_ALIVE: '30m' }, windowsHide: true, stdio: 'ignore' });
-  ollamaProc.on('exit', () => { ollamaProc = null; });
-  ollamaProc.on('error', () => { ollamaProc = null; });
-  for (let t0 = Date.now(); Date.now() - t0 < 45000; await sleep(700)) if (await ollamaAlive()) { send('progress', null); return; }
-  throw new Error('Ollama не запустилась (проверьте драйвер видеокарты)');
+  await startOllama(bin);
+}
+
+// Запуск Ollama: ровно один процесс и один ожидающий цикл. Раньше после тайм-аута (45 с) процесс
+// оставался жить, а следующий тик запускал ещё один `ollama serve` — на первом запуске их набиралось
+// несколько, они грузили CPU и перебивали друг друга; интерфейс висел на «Запускаю Ollama…».
+let ollamaStarting = null;
+function startOllama(bin) {
+  if (ollamaStarting) return ollamaStarting;
+  ollamaStarting = (async () => {
+    try {
+      if (!ollamaProc) {
+        const p = spawn(bin, ['serve'], { env: { ...process.env, OLLAMA_HOST: '127.0.0.1:11434', OLLAMA_KEEP_ALIVE: '30m' }, windowsHide: true, stdio: 'ignore' });
+        ollamaProc = p;
+        p.on('exit', () => { if (ollamaProc === p) ollamaProc = null; });
+        p.on('error', () => { if (ollamaProc === p) ollamaProc = null; });
+      }
+      // Первый запуск свежераспакованной Ollama на Windows долгий: антивирус сканирует ~1,4 ГБ, затем поиск GPU.
+      const t0 = Date.now(), LIMIT = 240000;
+      while (Date.now() - t0 < LIMIT) {
+        if (await ollamaAlive()) { send('progress', null); return; }
+        if (!ollamaProc) throw new Error('Ollama завершилась сразу после запуска (проверьте драйвер видеокарты)');
+        send('progress', { text: `Запускаю Ollama… ${Math.round((Date.now() - t0) / 1000)} с (первый раз — до пары минут)`, pct: null });
+        await sleep(700);
+      }
+      killOllama();
+      throw new Error('Ollama не запустилась за 4 минуты (антивирус или драйвер видеокарты)');
+    } catch (e) {
+      send('progress', null); // не оставляем на экране «Запускаю Ollama…»
+      throw e;
+    } finally { ollamaStarting = null; }
+  })();
+  return ollamaStarting;
 }
 
 async function ensureLlm() {
@@ -707,6 +735,7 @@ load();
 if (S.engine === 'offline') S.engine = 'google'; // офлайн-движок удалён
 if (process.platform === 'darwin' && S.legacyCapture) app.commandLine.appendSwitch('disable-features', 'ScreenCaptureKitMac');
 app.whenReady().then(() => {
+  if (process.platform === 'win32') app.setAppUserModelId('com.example.screentranslator');
   createWindow();
   buildTray();
   globalShortcut.register('CommandOrControl+Shift+T', () => setPaused(!paused));
